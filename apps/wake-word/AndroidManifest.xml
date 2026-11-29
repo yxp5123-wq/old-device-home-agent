@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="cn.local.sharpwake" android:versionCode="18" android:versionName="0.13.1">
+    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="17" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
+    <permission android:name="cn.local.sharpwake.permission.AMBIENT_LEVEL" android:protectionLevel="signature" />
+    <uses-permission android:name="cn.local.sharpwake.permission.AMBIENT_LEVEL" />
+    <permission android:name="cn.local.sharpwake.permission.DASHBOARD_CONTROL" android:protectionLevel="signature" />
+    <application android:label="夏普语音唤醒" android:allowBackup="false">
+        <service android:name=".WakeService" android:exported="true" android:permission="android.permission.DUMP" />
+        <receiver android:name=".DashboardVoiceReceiver"
+            android:exported="true" android:permission="cn.local.sharpwake.permission.DASHBOARD_CONTROL" />
+        <activity android:name=".VoiceDisplay" android:exported="false"
+            android:excludeFromRecents="true" android:noHistory="true" android:launchMode="singleTop"
+            android:theme="@android:style/Theme.Holo.NoActionBar.Fullscreen" />
+    </application>
+</manifest>

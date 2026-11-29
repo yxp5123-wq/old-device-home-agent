@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.local.sharpdevice" android:versionCode="2" android:versionName="0.2">
+    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="17" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <application android:label="夏普本机设备" android:allowBackup="false">
+        <service android:name=".DeviceService" android:exported="true"
+            android:permission="android.permission.DUMP" />
+    </application>
+</manifest>

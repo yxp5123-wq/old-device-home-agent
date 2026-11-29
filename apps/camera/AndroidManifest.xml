@@ -1,0 +1,18 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="cn.local.sharpcamera" android:versionCode="2" android:versionName="1.1">
+    <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="17" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" />
+    <application android:label="轻量相机" android:icon="@android:drawable/ic_menu_camera"
+        android:allowBackup="false" android:theme="@android:style/Theme.Holo.NoActionBar">
+        <activity android:name=".CameraActivity" android:label="轻量相机"
+            android:screenOrientation="portrait" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".PhotosActivity" android:label="本机照片"
+            android:theme="@android:style/Theme.Holo" android:exported="false" />
+    </application>
+</manifest>

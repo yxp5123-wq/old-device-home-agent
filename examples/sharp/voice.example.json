@@ -1,0 +1,6 @@
+{
+  "app_uid": 10000,
+  "local_token": "replace-with-device-local-token-of-at-least-32-characters",
+  "ca_path": "/data/zsk-smart-speaker/ca-certificates.crt",
+  "state_dir": "/data/zsk-smart-speaker/voice"
+}

@@ -1,0 +1,32 @@
+{
+  "version": 3,
+  "agents": {
+    "defaults": {
+      "workspace": "~/.picoclaw/workspace",
+      "restrict_to_workspace": true,
+      "model_name": "deepseek-flash"
+    }
+  },
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 18794
+  },
+  "channel_list": {
+    "pico": {
+      "enabled": true,
+      "type": "pico",
+      "settings": {
+        "token": "replace-with-your-device-local-token"
+      }
+    }
+  },
+  "model_list": [
+    {
+      "model_name": "deepseek-flash",
+      "model": "openai/deepseek-flash",
+      "api_base": "http://127.0.0.1:18795/v1",
+      "api_keys": ["replace-with-your-device-local-token"],
+      "extra_body": { "thinking": { "type": "disabled" } }
+    }
+  ]
+}

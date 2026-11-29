@@ -1,0 +1,773 @@
+diff --git a/pkg/agent/agent.go b/pkg/agent/agent.go
+index 26abe90..a548561 100644
+--- a/pkg/agent/agent.go
++++ b/pkg/agent/agent.go
+@@ -537,8 +537,9 @@ func (al *AgentLoop) runAgentLoop(
+ 		return "", err
+ 	}
+ 
+-	// Record last channel for heartbeat notifications (skip internal channels and cli)
+-	if opts.Dispatch.Channel() != "" &&
++	// Record the last conversational destination for heartbeat notifications.
++	transient := opts.Dispatch.InboundContext != nil && opts.Dispatch.InboundContext.TransientTurnID != ""
++	if !transient && opts.Dispatch.Channel() != "" &&
+ 		opts.Dispatch.ChatID() != "" &&
+ 		!constants.IsInternalChannel(opts.Dispatch.Channel()) {
+ 		channelKey := fmt.Sprintf("%s:%s", opts.Dispatch.Channel(), opts.Dispatch.ChatID())
+@@ -551,12 +552,14 @@ func (al *AgentLoop) runAgentLoop(
+ 		}
+ 	}
+ 
+-	ensureSessionMetadata(
+-		agent.Sessions,
+-		opts.Dispatch.SessionKey,
+-		opts.Dispatch.SessionScope,
+-		opts.Dispatch.SessionAliases,
+-	)
++	if !opts.NoHistory {
++		ensureSessionMetadata(
++			agent.Sessions,
++			opts.Dispatch.SessionKey,
++			opts.Dispatch.SessionScope,
++			opts.Dispatch.SessionAliases,
++		)
++	}
+ 
+ 	turnScope := al.newTurnEventScope(
+ 		agent.ID,
+diff --git a/pkg/agent/agent_mcp.go b/pkg/agent/agent_mcp.go
+index e8cdf81..3ea83ba 100644
+--- a/pkg/agent/agent_mcp.go
++++ b/pkg/agent/agent_mcp.go
+@@ -169,7 +169,7 @@ func (al *AgentLoop) ensureMCPInitialized(ctx context.Context) error {
+ 					mcpTool.SetEventPublisher(al.runtimeEvents)
+ 
+ 					if registerAsHidden {
+-						agent.Tools.RegisterHidden(mcpTool)
++						agent.Tools.RegisterDeferredMCP(mcpTool)
+ 					} else {
+ 						agent.Tools.Register(mcpTool)
+ 					}
+diff --git a/pkg/agent/agent_message.go b/pkg/agent/agent_message.go
+index 419664e..d3ce4ae 100644
+--- a/pkg/agent/agent_message.go
++++ b/pkg/agent/agent_message.go
+@@ -189,7 +189,8 @@ func (al *AgentLoop) processMessage(ctx context.Context, msg bus.InboundMessage)
+ 		SenderID:                msg.SenderID,
+ 		SenderDisplayName:       msg.Sender.DisplayName,
+ 		DefaultResponse:         defaultResponse,
+-		EnableSummary:           true,
++		EnableSummary:           msg.Context.TransientTurnID == "",
++		NoHistory:               msg.Context.TransientTurnID != "",
+ 		SendResponse:            false,
+ 		AllowInterimPicoPublish: true,
+ 	}
+@@ -234,11 +235,17 @@ func (al *AgentLoop) resolveMessageRoute(msg bus.InboundMessage) (routing.Resolv
+ }
+ 
+ func (al *AgentLoop) allocateRouteSession(route routing.ResolvedRoute, msg bus.InboundMessage) session.Allocation {
+-	return session.AllocateRouteSession(session.AllocationInput{
++	allocation := session.AllocateRouteSession(session.AllocationInput{
+ 		AgentID:       route.AgentID,
+ 		Context:       normalizedInboundContext(msg),
+ 		SessionPolicy: route.SessionPolicy,
+ 	})
++	if id := msg.Context.TransientTurnID; id != "" {
++		// A separate turn key keeps the request out of the chat's steering queue.
++		allocation.SessionKey = session.BuildOpaqueSessionKey("transient:" + id)
++		allocation.SessionAliases = nil
++	}
++	return allocation
+ }
+ 
+ func (al *AgentLoop) processSystemMessage(
+diff --git a/pkg/agent/context_archive.go b/pkg/agent/context_archive.go
+new file mode 100644
+index 0000000..c08b410
+--- /dev/null
++++ b/pkg/agent/context_archive.go
+@@ -0,0 +1,129 @@
++package agent
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++	"strings"
++	"time"
++)
++
++const maxArchiveTail = 256 * 1024
++
++// archiveCoversVoice checks the last durable user/assistant pair. Voice sends
++// the current reply to its journal after Pico finishes the turn, so a user-only
++// row at the end is excluded. Ordinary token assembly never calls this check.
++func archiveCoversVoice(stateDir string) bool {
++	if stateDir == "" {
++		return true
++	}
++	if _, err := os.Stat(filepath.Join(stateDir, "pending.json")); !errors.Is(err, os.ErrNotExist) {
++		return false
++	}
++	file, err := os.Open(filepath.Join(filepath.Dir(stateDir), "voice-turns.jsonl"))
++	if errors.Is(err, os.ErrNotExist) {
++		return true
++	}
++	if err != nil {
++		return false
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil {
++		return false
++	}
++	start := max(0, info.Size()-maxArchiveTail)
++	if _, err = file.Seek(start, io.SeekStart); err != nil {
++		return false
++	}
++	tail := bufio.NewReader(io.LimitReader(file, info.Size()-start))
++	var latestID string
++	var offset int64 = start
++	var expectedOffset int64
++	if start > 0 {
++		first, err := tail.ReadBytes('\n')
++		if err != nil {
++			return false
++		}
++		offset += int64(len(first))
++	}
++	for {
++		line, err := tail.ReadBytes('\n')
++		if err != nil {
++			break
++		}
++		offset += int64(len(line))
++		var event struct {
++			Role   string `json:"role"`
++			TurnID string `json:"turn_id"`
++		}
++		if json.Unmarshal(line, &event) == nil && event.Role == "assistant" && event.TurnID != "" {
++			latestID = event.TurnID
++			expectedOffset = offset
++		}
++	}
++	if latestID == "" {
++		return start == 0
++	}
++	committed, err := os.Open(filepath.Join(stateDir, "committed.json"))
++	if err != nil {
++		return false
++	}
++	defer committed.Close()
++	var mark struct {
++		TurnID string `json:"turn_id"`
++		Offset int64  `json:"offset"`
++	}
++	if err = json.NewDecoder(io.LimitReader(committed, 4096)).Decode(&mark); err != nil {
++		return false
++	}
++	return mark.TurnID == latestID && mark.Offset >= expectedOffset && mark.Offset <= info.Size()
++}
++
++// If the context hits its hard limit during an archive outage, preserve a local
++// copy of the original active messages and all tool results before trimming.
++func preserveContextBeforeEmergency(stateDir, sessionKey string, summary string, messages any) error {
++	if stateDir == "" {
++		return nil
++	}
++	dir := filepath.Join(stateDir, "context-recovery")
++	if err := os.MkdirAll(dir, 0700); err != nil {
++		return err
++	}
++	tmp, err := os.CreateTemp(dir, ".context-")
++	if err != nil {
++		return err
++	}
++	defer tmp.Close()
++	defer os.Remove(tmp.Name())
++	snapshot := struct {
++		Session string `json:"session"`
++		Time    string `json:"created_at"`
++		Summary string `json:"summary"`
++		History any    `json:"history"`
++	}{sessionKey, time.Now().UTC().Format(time.RFC3339Nano), summary, messages}
++	if err := json.NewEncoder(tmp).Encode(snapshot); err != nil {
++		return err
++	}
++	if err := tmp.Sync(); err != nil {
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		return err
++	}
++	name := strings.TrimPrefix(filepath.Base(tmp.Name()), ".context-")
++	target := filepath.Join(dir, fmt.Sprintf("context-%d-%s.json", time.Now().UTC().UnixNano(), name))
++	if err := os.Rename(tmp.Name(), target); err != nil {
++		return err
++	}
++	handle, err := os.Open(dir)
++	if err != nil {
++		return err
++	}
++	defer handle.Close()
++	return handle.Sync()
++}
+diff --git a/pkg/agent/context_archive_test.go b/pkg/agent/context_archive_test.go
+new file mode 100644
+index 0000000..adf73da
+--- /dev/null
++++ b/pkg/agent/context_archive_test.go
+@@ -0,0 +1,85 @@
++package agent
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestArchiveCheckpointExcludesUnfinishedTurn(t *testing.T) {
++	base := t.TempDir()
++	state := filepath.Join(base, "archive")
++	if err := os.Mkdir(state, 0700); err != nil {
++		t.Fatal(err)
++	}
++	pair := []byte("{\"role\":\"user\",\"turn_id\":\"one\"}\n{\"role\":\"assistant\",\"turn_id\":\"one\"}\n")
++	journal := append(append([]byte{}, pair...), []byte("{\"role\":\"user\",\"turn_id\":\"two\"}\n")...)
++	if err := os.WriteFile(filepath.Join(base, "voice-turns.jsonl"), journal, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if archiveCoversVoice(state) {
++		t.Fatal("unarchived complete turn admitted")
++	}
++	m, err := json.Marshal(map[string]any{"turn_id": "one", "offset": len(pair)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = os.WriteFile(filepath.Join(state, "committed.json"), m, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if !archiveCoversVoice(state) {
++		t.Fatal("latest complete turn is archived")
++	}
++	pending := filepath.Join(state, "pending.json")
++	if err = os.WriteFile(pending, []byte("{}"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if archiveCoversVoice(state) {
++		t.Fatal("commit still pending")
++	}
++	if err = os.Remove(pending); err != nil {
++		t.Fatal(err)
++	}
++	journal = append(journal, []byte("{\"role\":\"assistant\",\"turn_id\":\"two\"}\n")...)
++	if err = os.WriteFile(filepath.Join(base, "voice-turns.jsonl"), journal, 0600); err != nil {
++		t.Fatal(err)
++	}
++	if archiveCoversVoice(state) {
++		t.Fatal("new complete turn requires a commit")
++	}
++}
++
++func TestArchiveEmergencySnapshotPreservesMessages(t *testing.T) {
++	state := t.TempDir()
++	err := preserveContextBeforeEmergency(state, "dialogue", "old summary", []string{"message", "tool result"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	files, err := filepath.Glob(filepath.Join(state, "context-recovery", "context-*.json"))
++	if err != nil || len(files) != 1 {
++		t.Fatalf("snapshot missing: %v %v", files, err)
++	}
++	b, err := os.ReadFile(files[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++	var data struct {
++		Session string
++		Summary string
++		History []string
++	}
++	if err = json.Unmarshal(b, &data); err != nil {
++		t.Fatal(err)
++	}
++	if data.Session != "dialogue" || data.Summary != "old summary" || len(data.History) != 2 || data.History[1] != "tool result" {
++		t.Fatalf("wrong snapshot: %+v", data)
++	}
++	info, err := os.Stat(files[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++	if info.Mode().Perm() != 0600 {
++		t.Fatalf("unexpected snapshot mode: %v", info.Mode())
++	}
++}
+diff --git a/pkg/agent/context_legacy.go b/pkg/agent/context_legacy.go
+index 908c3d8..8366f3d 100644
+--- a/pkg/agent/context_legacy.go
++++ b/pkg/agent/context_legacy.go
+@@ -3,6 +3,7 @@ package agent
+ import (
+ 	"context"
+ 	"fmt"
++	"os"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -40,6 +41,15 @@ func (m *legacyContextManager) Compact(_ context.Context, req *CompactRequest) e
+ 	switch req.Reason {
+ 	case ContextCompressReasonProactive, ContextCompressReasonRetry:
+ 		// Sync emergency compression — budget exceeded.
++		if stateDir := os.Getenv("PICOCLAW_ARCHIVE_STATE_DIR"); stateDir != "" {
++			if agent := m.al.registry.GetDefaultAgent(); agent != nil {
++				err := preserveContextBeforeEmergency(stateDir, req.SessionKey,
++					agent.Sessions.GetSummary(req.SessionKey), agent.Sessions.GetHistory(req.SessionKey))
++				if err != nil {
++					return fmt.Errorf("preserve context before compression: %w", err)
++				}
++			}
++		}
+ 		if result, ok := m.forceCompression(req.SessionKey); ok {
+ 			m.al.emitEvent(
+ 				runtimeevents.KindAgentContextCompress,
+@@ -97,6 +107,10 @@ func (m *legacyContextManager) maybeSummarize(sessionKey string) {
+ 						})
+ 					}
+ 				}()
++				if !archiveCoversVoice(os.Getenv("PICOCLAW_ARCHIVE_STATE_DIR")) {
++					logger.Debug("Context summarization waits for archive checkpoint")
++					return
++				}
+ 				logger.Debug("Memory threshold reached. Optimizing conversation history...")
+ 				m.summarizeSession(agent, sessionKey)
+ 			}()
+diff --git a/pkg/agent/pipeline_execute.go b/pkg/agent/pipeline_execute.go
+index 59e3331..ab1b506 100644
+--- a/pkg/agent/pipeline_execute.go
++++ b/pkg/agent/pipeline_execute.go
+@@ -567,7 +567,7 @@ toolLoop:
+ 			ts.sessionKey,
+ 			ts.opts.Dispatch.SessionScope,
+ 		)
+-		toolResult := ts.agent.Tools.ExecuteWithContext(
++		toolResult := ts.agent.Tools.ExecuteWithDeferredMCP(
+ 			execCtx,
+ 			toolName,
+ 			toolArgs,
+diff --git a/pkg/agent/pipeline_finalize.go b/pkg/agent/pipeline_finalize.go
+index d42f109..c681162 100644
+--- a/pkg/agent/pipeline_finalize.go
++++ b/pkg/agent/pipeline_finalize.go
+@@ -31,6 +31,11 @@ func (p *Pipeline) Finalize(
+ 			return al.abortTurn(ts)
+ 		}
+ 		ts.setPhase(TurnPhaseCompleted)
++		if ts.channel == "pico" && ts.opts.InboundContext.Raw["voice_receipts"] == "true" {
++			msg := outboundMessageForTurn(ts, "[tool receipts delivered]")
++			msg.Context.Raw["tool_receipts_done"] = "true"
++			_ = al.bus.PublishOutbound(turnCtx, msg)
++		}
+ 		return turnResult{
+ 			finalContent: finalContent,
+ 			modelName:    exec.llmModelName,
+@@ -98,6 +103,11 @@ func (p *Pipeline) Finalize(
+ 		}, streamErr
+ 	}
+ 	ts.setPhase(TurnPhaseCompleted)
++	if ts.channel == "pico" && ts.opts.InboundContext.Raw["voice_receipts"] == "true" && finalContent != "" {
++		msg := outboundMessageForTurn(ts, finalContent)
++		msg.Context.Raw["voice_turn_done"] = "true"
++		_ = al.bus.PublishOutbound(turnCtx, msg)
++	}
+ 	return turnResult{
+ 		finalContent: finalContent,
+ 		modelName:    exec.llmModelName,
+diff --git a/pkg/agent/turn_profile_test.go b/pkg/agent/turn_profile_test.go
+index eb79d52..778342f 100644
+--- a/pkg/agent/turn_profile_test.go
++++ b/pkg/agent/turn_profile_test.go
+@@ -187,6 +187,51 @@ func TestTurnProfile_HistoryOffSuppressesHistoryAndPersistence(t *testing.T) {
+ 	}
+ }
+ 
++func TestTransientInboundTurnSkipsConversation(t *testing.T) {
++	provider := &turnProfileCaptureProvider{}
++	al := newTurnProfileAgentLoop(t, &config.Config{}, provider)
++	agent := al.GetRegistry().GetDefaultAgent()
++	msg := bus.InboundMessage{
++		Context: bus.InboundContext{Channel: "pico", ChatID: "pico:sharp-test", SenderID: "pico-user", ChatType: "direct"},
++		Content: "new request",
++	}
++	route, _, err := al.resolveMessageRoute(msg)
++	if err != nil {
++		t.Fatal(err)
++	}
++	normalKey := al.allocateRouteSession(route, msg).SessionKey
++	agent.Sessions.AddMessage(normalKey, "user", "old request")
++	agent.Sessions.SetSummary(normalKey, "old summary")
++	msg.Context.TransientTurnID = "test-transient-id"
++	transientKey := al.allocateRouteSession(route, msg).SessionKey
++	if transientKey == normalKey {
++		t.Fatal("transient turn shares the conversation key")
++	}
++	if _, err := al.processMessage(context.Background(), msg); err != nil {
++		t.Fatal(err)
++	}
++	if len(provider.messages) != 2 || provider.messages[1].Content != "new request" ||
++		strings.Contains(provider.messages[0].Content, "old summary") {
++		t.Fatalf("transient model input = %#v", provider.messages)
++	}
++	if got := agent.Sessions.GetHistory(transientKey); len(got) != 0 {
++		t.Fatalf("transient turn saved %d messages", len(got))
++	}
++	if got := agent.Sessions.GetHistory(normalKey); len(got) != 1 || got[0].Content != "old request" {
++		t.Fatalf("conversation history changed: %#v", got)
++	}
++	msg.Context.TransientTurnID = ""
++	if _, err := al.processMessage(context.Background(), msg); err != nil {
++		t.Fatal(err)
++	}
++	if len(provider.messages) < 3 || provider.messages[1].Content != "old request" {
++		t.Fatalf("ordinary model input = %#v", provider.messages)
++	}
++	if got := agent.Sessions.GetHistory(normalKey); len(got) != 3 {
++		t.Fatalf("ordinary conversation saved %d messages, want 3", len(got))
++	}
++}
++
+ func TestTurnProfile_ProcessMessageUsesEnabledTurnProfile(t *testing.T) {
+ 	cfg := &config.Config{
+ 		Agents: config.AgentsConfig{
+diff --git a/pkg/agent/turn_state.go b/pkg/agent/turn_state.go
+index 2440b5a..14d3dc4 100644
+--- a/pkg/agent/turn_state.go
++++ b/pkg/agent/turn_state.go
+@@ -274,7 +274,7 @@ func newTurnState(agent *AgentInstance, opts processOptions, scope turnEventScop
+ 	}
+ 
+ 	// Bind session store and capture initial history length for rollback logic
+-	if agent != nil && agent.Sessions != nil {
++	if !opts.NoHistory && agent.Sessions != nil {
+ 		ts.session = agent.Sessions
+ 		history := agent.Sessions.GetHistory(opts.Dispatch.SessionKey)
+ 		ts.initialHistoryLength = len(history)
+diff --git a/pkg/bus/types.go b/pkg/bus/types.go
+index 0e23ea0..b27adee 100644
+--- a/pkg/bus/types.go
++++ b/pkg/bus/types.go
+@@ -31,6 +31,8 @@ type InboundContext struct {
+ 	ReplyToMessageID string `json:"reply_to_message_id,omitempty"`
+ 	ReplyToSenderID  string `json:"reply_to_sender_id,omitempty"`
+ 
++	TransientTurnID string `json:"transient_turn_id,omitempty"` // Internal ID for a turn that skips session history.
++
+ 	ReplyHandles map[string]string `json:"reply_handles,omitempty"`
+ 	Raw          map[string]string `json:"raw,omitempty"`
+ }
+diff --git a/pkg/channels/pico/pico.go b/pkg/channels/pico/pico.go
+index 587f889..e8a1918 100644
+--- a/pkg/channels/pico/pico.go
++++ b/pkg/channels/pico/pico.go
+@@ -297,6 +297,14 @@ func (c *PicoChannel) Send(ctx context.Context, msg bus.OutboundMessage) ([]stri
+ 	if !c.IsRunning() {
+ 		return nil, channels.ErrNotRunning
+ 	}
++	if msg.Context.Raw["voice_turn_done"] == "true" {
++		return nil, c.broadcastToSession(msg.ChatID, newMessage("voice_turn.done", map[string]any{
++			PayloadKeyContent: msg.Content,
++		}))
++	}
++	if msg.Context.Raw["tool_receipts_done"] == "true" {
++		return nil, c.broadcastToSession(msg.ChatID, newMessage("tool_receipts.done", nil))
++	}
+ 	isThought := outboundMessageIsThought(msg)
+ 	isToolFeedback := outboundMessageIsToolFeedback(msg)
+ 	isToolCalls := outboundMessageIsToolCalls(msg)
+@@ -1187,6 +1195,20 @@ func (c *PicoChannel) handleMessageSend(pc *picoConn, msg PicoMessage) {
+ 		return
+ 	}
+ 
++	var transientTurnID string
++	if raw, present := msg.Payload["no_history"]; present {
++		noHistory, ok := raw.(bool)
++		if !ok {
++			pc.writeJSON(newErrorWithPayload("invalid_no_history", "no_history must be a boolean", map[string]any{
++				"request_id": msg.ID,
++			}))
++			return
++		}
++		if noHistory {
++			transientTurnID = uuid.NewString()
++		}
++	}
++
+ 	sessionID := msg.SessionID
+ 	if sessionID == "" {
+ 		sessionID = pc.sessionID
+@@ -1201,6 +1223,10 @@ func (c *PicoChannel) handleMessageSend(pc *picoConn, msg PicoMessage) {
+ 		"conn_id":    pc.id,
+ 	}
+ 
++	if receive, ok := msg.Payload["voice_receipts"].(bool); ok && receive {
++		metadata["voice_receipts"] = "true"
++	}
++
+ 	logger.DebugCF("pico", "Received message", map[string]any{
+ 		"session_id": sessionID,
+ 		"preview":    truncate(content, 50),
+@@ -1218,12 +1244,13 @@ func (c *PicoChannel) handleMessageSend(pc *picoConn, msg PicoMessage) {
+ 	}
+ 
+ 	inboundCtx := bus.InboundContext{
+-		Channel:   "pico",
+-		ChatID:    chatID,
+-		ChatType:  "direct",
+-		SenderID:  senderID,
+-		MessageID: msg.ID,
+-		Raw:       metadata,
++		Channel:         "pico",
++		ChatID:          chatID,
++		ChatType:        "direct",
++		SenderID:        senderID,
++		MessageID:       msg.ID,
++		TransientTurnID: transientTurnID,
++		Raw:             metadata,
+ 	}
+ 
+ 	c.HandleInboundContext(c.ctx, chatID, content, media, inboundCtx, sender)
+diff --git a/pkg/channels/pico/pico_test.go b/pkg/channels/pico/pico_test.go
+index b776b41..902612b 100644
+--- a/pkg/channels/pico/pico_test.go
++++ b/pkg/channels/pico/pico_test.go
+@@ -58,6 +58,46 @@ func TestHandleMessageSend_ForwardsMessageMetadata(t *testing.T) {
+ 
+ 	select {
+ 	case inbound := <-msgBus.InboundChan():
++		if inbound.Context.TransientTurnID != "" {
++			t.Fatal("ordinary messages must retain history")
++		}
++		if inbound.Content != "hello" {
++			t.Fatalf("content = %q, want hello", inbound.Content)
++		}
++		if got := inbound.Context.Raw["session_id"]; got != "sess-1" {
++			t.Fatalf("session_id raw = %q, want sess-1", got)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("expected inbound pico message")
++	}
++}
++
++func TestHandleMessageSend_ForwardsTransientTurnID(t *testing.T) {
++	msgBus := bus.NewMessageBus()
++	bc := &config.Channel{Type: config.ChannelPico, Enabled: true}
++	cfg := &config.PicoSettings{}
++	cfg.SetToken("test-token")
++	ch, err := NewPicoChannel(bc, cfg, msgBus)
++	if err != nil {
++		t.Fatalf("NewPicoChannel: %v", err)
++	}
++	ch.ctx = context.Background()
++
++	ch.handleMessageSend(&picoConn{id: "conn-1", sessionID: "sess-1"}, PicoMessage{
++		Type:      TypeMessageSend,
++		ID:        "msg-1",
++		SessionID: "sess-1",
++		Payload: map[string]any{
++			PayloadKeyContent: "hello",
++			"no_history":      true,
++		},
++	})
++
++	select {
++	case inbound := <-msgBus.InboundChan():
++		if inbound.Context.TransientTurnID == "" {
++			t.Fatal("expected a transient turn ID")
++		}
+ 		if inbound.Content != "hello" {
+ 			t.Fatalf("content = %q, want hello", inbound.Content)
+ 		}
+diff --git a/pkg/tools/registry.go b/pkg/tools/registry.go
+index e90d683..bf08501 100644
+--- a/pkg/tools/registry.go
++++ b/pkg/tools/registry.go
+@@ -15,9 +15,10 @@ import (
+ )
+ 
+ type ToolEntry struct {
+-	Tool   Tool
+-	IsCore bool
+-	TTL    int
++	Tool             Tool
++	IsCore           bool
++	TTL              int
++	exactDeferredMCP bool
+ }
+ 
+ type ToolRegistry struct {
+@@ -88,8 +89,18 @@ func (r *ToolRegistry) Register(tool Tool) {
+ 	logger.DebugCF("tools", "Registered core tool", map[string]any{"name": name})
+ }
+ 
+-// RegisterHidden saves hidden tools (visible only via TTL)
++// RegisterHidden saves hidden tools (visible and callable only via TTL).
+ func (r *ToolRegistry) RegisterHidden(tool Tool) {
++	r.registerHidden(tool, false)
++}
++
++// RegisterDeferredMCP keeps a discoverable MCP tool out of the model-facing tool list.
++// The agent dispatcher may resolve an exact call to it after turn-policy checks.
++func (r *ToolRegistry) RegisterDeferredMCP(tool Tool) {
++	r.registerHidden(tool, true)
++}
++
++func (r *ToolRegistry) registerHidden(tool Tool, exactDeferredMCP bool) {
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 	name := tool.Name()
+@@ -106,9 +117,8 @@ func (r *ToolRegistry) RegisterHidden(tool Tool) {
+ 			map[string]any{"name": name})
+ 	}
+ 	r.tools[name] = &ToolEntry{
+-		Tool:   tool,
+-		IsCore: false,
+-		TTL:    0,
++		Tool:             tool,
++		exactDeferredMCP: exactDeferredMCP,
+ 	}
+ 	if aware, ok := tool.(mediaStoreAware); ok && r.mediaStore != nil {
+ 		aware.SetMediaStore(r.mediaStore)
+@@ -240,6 +250,18 @@ func (r *ToolRegistry) Get(name string) (Tool, bool) {
+ 	return entry.Tool, true
+ }
+ 
++// getDeferredMCP resolves a registered and allowed exact name without affecting
++// TTL or exposing its schema in any other request.
++func (r *ToolRegistry) getDeferredMCP(name string) (Tool, bool) {
++	r.mu.RLock()
++	defer r.mu.RUnlock()
++	entry, ok := r.tools[name]
++	if !ok || !entry.exactDeferredMCP || !r.toolAllowedLocked(name) {
++		return nil, false
++	}
++	return entry.Tool, true
++}
++
+ func (r *ToolRegistry) Execute(ctx context.Context, name string, args map[string]any) *ToolResult {
+ 	return r.ExecuteWithContext(ctx, name, args, "", "", nil)
+ }
+@@ -254,6 +276,30 @@ func (r *ToolRegistry) ExecuteWithContext(
+ 	args map[string]any,
+ 	channel, chatID string,
+ 	asyncCallback AsyncCallback,
++) *ToolResult {
++	return r.executeWithContext(ctx, name, args, channel, chatID, asyncCallback, false)
++}
++
++// ExecuteWithDeferredMCP runs a tool after the agent has checked its turn
++// profile and approval hooks. An exact deferred MCP name uses the same argument
++// validation and execution path as a visible tool.
++func (r *ToolRegistry) ExecuteWithDeferredMCP(
++	ctx context.Context,
++	name string,
++	args map[string]any,
++	channel, chatID string,
++	asyncCallback AsyncCallback,
++) *ToolResult {
++	return r.executeWithContext(ctx, name, args, channel, chatID, asyncCallback, true)
++}
++
++func (r *ToolRegistry) executeWithContext(
++	ctx context.Context,
++	name string,
++	args map[string]any,
++	channel, chatID string,
++	asyncCallback AsyncCallback,
++	resolveDeferredMCP bool,
+ ) *ToolResult {
+ 	logger.InfoCF("tool", "Tool execution started",
+ 		map[string]any{
+@@ -262,6 +308,12 @@ func (r *ToolRegistry) ExecuteWithContext(
+ 		})
+ 
+ 	tool, ok := r.Get(name)
++	if !ok && resolveDeferredMCP {
++		tool, ok = r.getDeferredMCP(name)
++		if ok {
++			logger.InfoCF("tool", "Resolved deferred MCP tool by exact name", map[string]any{"tool": name})
++		}
++	}
+ 	if !ok {
+ 		logger.ErrorCF("tool", "Tool not found",
+ 			map[string]any{
+@@ -484,11 +536,8 @@ func (r *ToolRegistry) Clone() *ToolRegistry {
+ 		}
+ 	}
+ 	for name, entry := range r.tools {
+-		clone.tools[name] = &ToolEntry{
+-			Tool:   entry.Tool,
+-			IsCore: entry.IsCore,
+-			TTL:    entry.TTL,
+-		}
++		copied := *entry
++		clone.tools[name] = &copied
+ 	}
+ 	return clone
+ }
+diff --git a/pkg/tools/registry_test.go b/pkg/tools/registry_test.go
+index ee63586..0f6a359 100644
+--- a/pkg/tools/registry_test.go
++++ b/pkg/tools/registry_test.go
+@@ -904,3 +904,48 @@ func TestToolRegistry_ExecuteWithContext_SanitizesInlineMediaWithoutStore(t *tes
+ 		t.Fatalf("expected inline media omission note, got %q", result.ForLLM)
+ 	}
+ }
++
++func TestToolRegistry_ExactDeferredMCP(t *testing.T) {
++	r := NewToolRegistry()
++	status := newMockTool("mcp_device_tv_status", "Read the TV status")
++	status.params = map[string]any{
++		"type": "object",
++		"properties": map[string]any{
++			"room": map[string]any{"type": "string"},
++		},
++		"required": []string{"room"},
++	}
++	r.RegisterDeferredMCP(status)
++	r.RegisterHidden(newMockTool("mcp_other_hidden", "An ordinary hidden tool"))
++
++	ctx := context.Background()
++	args := map[string]any{"room": "living room"}
++	for _, registry := range []*ToolRegistry{r, r.Clone()} {
++		if visible := len(registry.GetDefinitions()); visible != 0 {
++			t.Fatalf("hidden schemas visible at start: %d", visible)
++		}
++		if old := registry.Execute(ctx, status.Name(), args); !old.IsError {
++			t.Fatal("ordinary registry execution resolved a hidden tool")
++		}
++		if got := registry.ExecuteWithDeferredMCP(ctx, status.Name(), args, "pico", "voice", nil); got.IsError {
++			t.Fatalf("exact registered tool call failed: %+v", got)
++		}
++		if visible := len(registry.GetDefinitions()); visible != 0 {
++			t.Fatalf("exact-name call made hidden schemas visible: %d", visible)
++		}
++		invalid := registry.ExecuteWithDeferredMCP(ctx, status.Name(), map[string]any{"room": 42}, "", "", nil)
++		if !invalid.IsError || !strings.Contains(invalid.ForLLM, "invalid arguments") {
++			t.Fatalf("deferred call skipped argument validation: %+v", invalid)
++		}
++		for _, name := range []string{"mcp_device_tv_statu", "mcp_other_hidden"} {
++			got := registry.ExecuteWithDeferredMCP(ctx, name, args, "", "", nil)
++			if !got.IsError || !strings.Contains(got.ForLLM, "not found") {
++				t.Fatalf("%s was incorrectly resolved: %+v", name, got)
++			}
++		}
++		registry.SetAllowlist([]string{"another_tool"})
++		if got := registry.ExecuteWithDeferredMCP(ctx, status.Name(), args, "", "", nil); !got.IsError {
++			t.Fatal("exact-name lookup bypassed the current allowlist")
++		}
++	}
++}
