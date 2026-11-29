@@ -1,6 +1,6 @@
 # 构建与设备适配
 
-部署前可以先看[设计与环境配置](ARCHITECTURE.md)，了解语音服务、PicoClaw、设备工具和技能如何配合。
+把仓库给 AI 帮你部署时，让它先看[给 AI 的部署说明](AI-SETUP.md)。[设计与环境配置](ARCHITECTURE.md)说明语音服务、PicoClaw、设备工具和技能如何配合。
 
 ## 先在 Linux 验证
 

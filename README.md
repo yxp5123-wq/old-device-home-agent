@@ -6,6 +6,15 @@
 
 > Old Device Home Agent turns retired Android phones and tablets into low-power home assistants. It reuses their screens, microphones, speakers and sensors, and lets the agent choose tools and report what actually happened. This is an open development preview, first tested on the Sharp SBM303SH.
 
+## 两台老安卓机已经跑起来了
+
+| 实机 | 系统与配置 | 已验证的能力 |
+| --- | --- | --- |
+| 摩托罗拉戴妃+ MB526 | Android 2.3.7（CM7，API 10），ARMv7 单核 1 GHz，系统可见约 476 MiB 内存 | PicoClaw 真实模型对话、网页读取和搜索、本机终端；时钟天气看板和离线唤醒各自通过实机验证 |
+| 夏普 SBM303SH | Android 4.2.2（API 17），ARMv7 四核，系统可见约 1.78 GiB 内存 | 唤醒、语音转写、Agent 工具调用和播报；时钟天气看板、红外及已接入的家电工具 |
+
+旧手机负责交互和使用自身的设备接口，模型推理可以交给外部服务。单核的戴妃已经能跑轻量 Agent，夏普在这个基础上跑通了语音链路。 [两台设备的实测范围](docs/DEVICE-NOTES.md)
+
 ## 一台旧夏普已经能做什么
 
 - **开口就能用。** 说「你好夏普」唤醒，手机收音、转写和播报，Agent 根据原话决定要不要查资料或调用工具。
@@ -33,6 +42,10 @@ cd old-device-home-agent
 ```
 
 构建目录会生成 PicoClaw、语音服务、电视工具、终端和归档程序。也可以选择 `linux-amd64` 或 `linux-arm64`。请把要部署的机型和 [设备配置说明](docs/DEPLOYMENT.md) 一起交给你的 AI 助手，由它先构建，再核对该机型的权限和硬件能力。
+
+## 把部署交给你的 AI 助手
+
+把 [给 AI 的部署说明](docs/AI-SETUP.md) 的地址和你的设备型号发给它。说明书里有可直接复制的请求，也有识别设备、选择适配路线、配置工作区和验收的步骤。Android 2.3.7 的戴妃和 Android 4.2.2 的夏普都有参考路线。
 
 ## 下一台想接什么
 

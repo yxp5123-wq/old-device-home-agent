@@ -1,0 +1,21 @@
+{
+  "version": 3,
+  "agents": {
+    "defaults": {
+      "workspace": "~/.picoclaw/workspace",
+      "restrict_to_workspace": true,
+      "allow_read_outside_workspace": false,
+      "model_name": "deepseek-flash",
+      "max_parallel_turns": 1
+    }
+  },
+  "model_list": [
+    {
+      "model_name": "deepseek-flash",
+      "model": "openai/deepseek-flash",
+      "api_base": "https://api.deepseek.com/v1",
+      "api_keys": ["replace-with-your-model-key"],
+      "extra_body": { "thinking": { "type": "disabled" } }
+    }
+  ]
+}
