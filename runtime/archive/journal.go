@@ -88,17 +88,32 @@ func lineFrom(r *bufio.Reader) ([]byte, error) {
 	}
 }
 
+func validTurnID(id string) bool {
+	// Voice turns have numeric IDs. The web console uses a 32-digit hexadecimal ID.
+	if numeric, err := strconv.ParseUint(id, 10, 64); err == nil && numeric != 0 {
+		return true
+	}
+	if len(id) != 32 {
+		return false
+	}
+	for _, digit := range id {
+		if !(digit >= '0' && digit <= '9' || digit >= 'a' && digit <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func parseEvent(line []byte) (event, error) {
 	var e event
 	if err := json.Unmarshal(line, &e); err != nil {
 		return e, errors.New("原始记录格式错误")
 	}
-	t, err := strconv.ParseUint(e.TurnID, 10, 64)
-	if err != nil || t == 0 || (e.Role != "user" && e.Role != "assistant") ||
+	if !validTurnID(e.TurnID) || (e.Role != "user" && e.Role != "assistant") ||
 		strings.TrimSpace(e.Text) == "" {
 		return e, errors.New("原始记录字段错误")
 	}
-	if _, err = time.Parse(time.RFC3339Nano, e.Time); err != nil {
+	if _, err := time.Parse(time.RFC3339Nano, e.Time); err != nil {
 		return e, errors.New("原始记录时间无效")
 	}
 	return e, nil
@@ -157,12 +172,12 @@ func readBatch(f *os.File, end int64, c cursor) (batch, error) {
 	return b, nil
 }
 
-func usageTrigger(path string, f *os.File, end int64, c cursor) (uint64, string, int) {
+func usageTrigger(path string, f *os.File, end int64, c cursor) (string, int) {
 	// Read the recent tail only. A vote requires a completed turn in the journal.
 	const tailLimit = 256 << 10
 	usage, err := readTail(path, tailLimit)
 	if err != nil {
-		return 0, "", 0
+		return "", 0
 	}
 	counts := make(map[string]int)
 	for _, line := range bytes.Split(usage, []byte{'\n'}) {
@@ -181,30 +196,32 @@ func usageTrigger(path string, f *os.File, end int64, c cursor) (uint64, string,
 			}
 		}
 	}
-	lastID, _ := strconv.ParseUint(c.TurnID, 10, 64)
-	var chosenID uint64
-	var chosenText string
+	recent, offset := fileTail(f, end, tailLimit)
+	var chosenID string
 	var chosenCount int
-	questions := make(map[string]bool)
-	for _, line := range bytes.Split(fileTail(f, end, tailLimit), []byte{'\n'}) {
+	var questionID string
+	for _, line := range bytes.Split(recent, []byte{'\n'}) {
+		offset += int64(len(line) + 1)
+		if offset <= c.Offset {
+			continue
+		}
 		e, err := parseEvent(line)
 		if err != nil {
 			continue
 		}
 		if e.Role == "user" {
-			questions[e.TurnID] = true
+			questionID = e.TurnID
 			continue
 		}
-		if !questions[e.TurnID] {
+		if questionID != e.TurnID {
 			continue
 		}
-		id, _ := strconv.ParseUint(e.TurnID, 10, 64)
-		n := counts[e.TurnID]
-		if id > lastID && id > chosenID && n >= 128000 {
-			chosenID, chosenText, chosenCount = id, e.TurnID, n
+		questionID = ""
+		if n := counts[e.TurnID]; n >= 128000 {
+			chosenID, chosenCount = e.TurnID, n
 		}
 	}
-	return chosenID, chosenText, chosenCount
+	return chosenID, chosenCount
 }
 
 func readTail(path string, size int64) ([]byte, error) {
@@ -217,28 +234,37 @@ func readTail(path string, size int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fileTail(f, info.Size(), size), nil
+	raw, _ := fileTail(f, info.Size(), size)
+	return raw, nil
 }
 
-func fileTail(f *os.File, end, limit int64) []byte {
+// fileTail returns complete lines and the byte offset of their first line.
+func fileTail(f *os.File, end, limit int64) ([]byte, int64) {
 	start := max(int64(0), end-limit)
 	raw := make([]byte, end-start)
 	if len(raw) == 0 {
-		return nil
+		return nil, end
 	}
 	if _, err := f.ReadAt(raw, start); err != nil {
-		return nil
+		return nil, end
 	}
 	if start > 0 {
-		_, rest, found := bytes.Cut(raw, []byte{'\n'})
-		if !found {
-			return nil
+		var previous [1]byte
+		if _, err := f.ReadAt(previous[:], start-1); err != nil {
+			return nil, end
 		}
-		raw = rest
+		if previous[0] != '\n' {
+			first, rest, found := bytes.Cut(raw, []byte{'\n'})
+			if !found {
+				return nil, end
+			}
+			start += int64(len(first) + 1)
+			raw = rest
+		}
 	}
 	endLine := bytes.LastIndexByte(raw, '\n')
 	if endLine < 0 {
-		return nil
+		return nil, end
 	}
-	return raw[:endLine]
+	return raw[:endLine], start
 }

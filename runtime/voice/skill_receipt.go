@@ -19,6 +19,8 @@ type skillReceipt struct {
 	Text    string `json:"text"`
 	Pending string `json:"pending,omitempty"`
 	Notice  string `json:"notice,omitempty"`
+	Success string `json:"success,omitempty"`
+	End     bool   `json:"end,omitempty"`
 }
 
 func parseSkillReceipt(content string) (skillReceipt, bool) {
@@ -40,17 +42,17 @@ type tvPowerJob struct {
 	} `json:"result"`
 }
 
-func (v *voiceServer) waitTVPower(ctx context.Context, pending, alert string) string {
+func (v *voiceServer) waitTVPower(ctx context.Context, pending, alert, success string) string {
 	if alert == "" {
 		alert = "暂未确认电视操作结果。"
 	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 	return waitTVPowerJob(ctx, &http.Client{Timeout: 2 * time.Second},
-		"http://127.0.0.1:18810/power-jobs/"+pending, v.config.LocalToken, alert, time.Second)
+		"http://127.0.0.1:18810/power-jobs/"+pending, v.config.LocalToken, alert, success, time.Second)
 }
 
-func waitTVPowerJob(ctx context.Context, client *http.Client, url, token, alert string, interval time.Duration) string {
+func waitTVPowerJob(ctx context.Context, client *http.Client, url, token, alert, success string, interval time.Duration) string {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -69,7 +71,7 @@ func waitTVPowerJob(ctx context.Context, client *http.Client, url, token, alert 
 			if resp.StatusCode == 200 && decoded == nil && job.Done {
 				if job.Result.Verified || job.Result.Offline {
 					log.Print("SKILL_POWER_CONFIRMED")
-					return ""
+					return success
 				}
 				log.Print("SKILL_POWER_NOT_CONFIRMED")
 				if job.Result.Error != "" {
@@ -84,4 +86,14 @@ func waitTVPowerJob(ctx context.Context, client *http.Client, url, token, alert 
 		case <-ticker.C:
 		}
 	}
+}
+
+func finishVoiceTurn(output io.Writer, endListening bool) error {
+	if endListening {
+		// Android drains audio after the normal completion frame, then returns to wake-word mode.
+		if err := sendFrame(output, 5, []byte{0}); err != nil {
+			return err
+		}
+	}
+	return sendFrame(output, 2, nil)
 }

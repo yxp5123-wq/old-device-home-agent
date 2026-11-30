@@ -1,0 +1,6 @@
+{
+  "ssh_alias": "example-nas",
+  "address": "192.0.2.20",
+  "broadcast": "192.0.2.255",
+  "mac": "02:00:00:00:00:01"
+}

@@ -66,6 +66,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && os.Args[1] == "receipt-hook" {
+		return runReceiptHook(os.Stdin, os.Stdout)
+	}
 	if len(os.Args) == 2 && os.Args[1] == "prepare-search" && os.Geteuid() == 0 {
 		return prepareSearchConfigs()
 	}
@@ -299,7 +302,7 @@ func (v *voiceServer) replyToTranscript(ctx context.Context, output io.Writer, t
 		responseBytes += len(pcm)
 		return sendFrame(output, 1, pcm)
 	}
-	answer, err := v.conversation(ctx, text, realSession, deliver)
+	answer, endListening, err := v.conversation(ctx, text, realSession, deliver)
 	if answer != "" {
 		if archiveErr := v.writeEvent(v.journal, map[string]any{"role": "assistant", "text": answer}); archiveErr != nil {
 			return fmt.Errorf("save answer: %w", archiveErr)
@@ -312,7 +315,7 @@ func (v *voiceServer) replyToTranscript(ctx context.Context, output io.Writer, t
 		return errors.New("empty synthesized answer")
 	}
 	log.Printf("VOICE_DONE pcm_bytes=%d ms=%d", responseBytes, time.Since(start).Milliseconds())
-	return sendFrame(output, 2, nil)
+	return finishVoiceTurn(output, endListening)
 }
 
 func commandText(text string) string {
@@ -549,7 +552,7 @@ type picoEvent struct {
 	} `json:"payload"`
 }
 
-func (v *voiceServer) conversation(ctx context.Context, request, session string, audio func([]byte) error) (string, error) {
+func (v *voiceServer) conversation(ctx context.Context, request, session string, audio func([]byte) error) (string, bool, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	header := http.Header{"Authorization": []string{"Bearer " + v.config.LocalToken}}
@@ -558,9 +561,9 @@ func (v *voiceServer) conversation(ctx context.Context, request, session string,
 	if err != nil {
 		if res != nil {
 			res.Body.Close()
-			return "", fmt.Errorf("Pico gateway HTTP %d", res.StatusCode)
+			return "", false, fmt.Errorf("Pico gateway HTTP %d", res.StatusCode)
 		}
-		return "", fmt.Errorf("Pico gateway: %w", err)
+		return "", false, fmt.Errorf("Pico gateway: %w", err)
 	}
 	defer conn.Close()
 	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
@@ -572,7 +575,7 @@ func (v *voiceServer) conversation(ctx context.Context, request, session string,
 		"id":      strconv.FormatInt(time.Now().UnixNano(), 10),
 		"payload": payload,
 	}); err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	phrases := make(chan string, 64)
@@ -591,26 +594,26 @@ func (v *voiceServer) conversation(ctx context.Context, request, session string,
 	}
 	voiceErr := <-synthesized
 	if voiceErr != nil && (err == nil || !errors.Is(voiceErr, context.Canceled)) {
-		return answer, voiceErr
+		return answer, false, voiceErr
 	}
 	if err != nil {
-		return answer, err
+		return answer, false, err
 	}
 	for _, receipt := range receipts {
 		if receipt.Pending == "" {
 			continue
 		}
-		if notice := v.waitTVPower(ctx, receipt.Pending, receipt.Notice); notice != "" {
+		if notice := v.waitTVPower(ctx, receipt.Pending, receipt.Notice, receipt.Success); notice != "" {
 			additional := make(chan string, 1)
 			additional <- notice
 			close(additional)
 			if err := v.synthesize(ctx, additional, audio); err != nil {
-				return answer, err
+				return answer, false, err
 			}
 			answer += "\n" + notice
 		}
 	}
-	return answer, nil
+	return answer, len(receipts) == 1 && receipts[0].End, nil
 }
 
 func readAnswer(conn *websocket.Conn, session string, phrases chan<- string) (string, []skillReceipt, error) {
@@ -652,6 +655,9 @@ func readAnswer(conn *websocket.Conn, session string, phrases chan<- string) (st
 		}
 		p := event.Payload
 		if event.Kind == "voice_turn.done" {
+			for i := range delivered {
+				delivered[i].End = false
+			}
 			if !strings.HasPrefix(p.Content, spoken) {
 				spoken = ""
 			}
@@ -840,7 +846,7 @@ func (v *voiceServer) smoke(args []string) error {
 	bytes := 0
 	audio := func(pcm []byte) error { bytes += len(pcm); return nil }
 	session := "sharp-integration-smoke"
-	answer, err := v.conversation(ctx, transcript+" 本条是测试，先答原问题，再记住校验数字 "+args[1]+"，用两句回答。", session, audio)
+	answer, _, err := v.conversation(ctx, transcript+" 本条是测试，先答原问题，再记住校验数字 "+args[1]+"，用两句回答。", session, audio)
 	if err != nil {
 		return err
 	}
@@ -849,7 +855,7 @@ func (v *voiceServer) smoke(args []string) error {
 	}
 	log.Printf("SMOKE_FIRST_TURN pcm_bytes=%d", bytes)
 	bytes = 0
-	answer, err = v.conversation(ctx, "刚才请你记住的校验数字是什么？只回答数字。", session, audio)
+	answer, _, err = v.conversation(ctx, "刚才请你记住的校验数字是什么？只回答数字。", session, audio)
 	if err != nil {
 		return err
 	}

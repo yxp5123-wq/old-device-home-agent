@@ -20,6 +20,17 @@
       }
     }
   },
+  "hooks": {
+    "enabled": true,
+    "processes": {
+      "sharp_voice_receipt": {
+        "enabled": true,
+        "transport": "stdio",
+        "command": ["/data/zsk-smart-speaker/bin/sharp-voice", "receipt-hook"],
+        "intercept": ["after_tool"]
+      }
+    }
+  },
   "model_list": [
     {
       "model_name": "deepseek-flash",

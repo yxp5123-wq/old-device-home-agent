@@ -47,14 +47,14 @@ func shutdownDispatchFailure(output string) result {
 // shutdownOutput sees the marker as soon as adb writes it, even if the shell
 // stays open while the television shuts down.
 type shutdownOutput struct {
-	bytes.Buffer
-	sent chan<- struct{}
-	seen bool
+	buffer bytes.Buffer
+	sent   chan<- struct{}
+	seen   bool
 }
 
 func (o *shutdownOutput) Write(data []byte) (int, error) {
-	n, err := o.Buffer.Write(data)
-	if !o.seen && shutdownDispatchFailure(o.String()).Outcome == "" {
+	n, err := o.buffer.Write(data)
+	if !o.seen && shutdownDispatchFailure(o.buffer.String()).Outcome == "" {
 		o.seen = true
 		o.sent <- struct{}{}
 	}
@@ -71,7 +71,7 @@ func shutdownWithReceipt(ctx context.Context, tv television, dispatched func()) 
 		cmd := adbCommand(shellCtx, "-s", tv.address, "shell", shutdownCommand)
 		cmd.Stdout, cmd.Stderr = out, out
 		_ = cmd.Run()
-		finished <- out.String()
+		finished <- out.buffer.String()
 	}()
 	return awaitShutdown(ctx, tv.portOpen, sent, finished, dispatched, time.Second, 3*time.Second)
 }

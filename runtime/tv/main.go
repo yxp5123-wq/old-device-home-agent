@@ -40,6 +40,9 @@ var (
 )
 
 type noArgs struct{}
+type powerArgs struct {
+	ReplyMode string `json:"reply_mode,omitempty" jsonschema:"单项明确语音操作用 direct，复合请求或需要工具结果时省略"`
+}
 type adbArgs struct {
 	Command string `json:"command" jsonschema:"在已登记的康佳电视上执行的 ADB shell 命令"`
 }
@@ -47,7 +50,8 @@ type powerJobArgs struct {
 	ID string `json:"id" jsonschema:"电视开关机技能返回的操作编号"`
 }
 type inputArgs struct {
-	Input string `json:"input" jsonschema:"目标输入源 HDMI1 或 HDMI2"`
+	Input     string `json:"input" jsonschema:"目标输入源 HDMI1 或 HDMI2"`
+	ReplyMode string `json:"reply_mode,omitempty" jsonschema:"单项明确语音操作用 direct，其他请求省略"`
 }
 type result struct {
 	Verified   bool        `json:"verified"`
@@ -338,7 +342,7 @@ func serve(auth string) error {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "tv_shutdown", Description: "通过夏普直连 ADB 让康佳电视执行正常关机（svc power shutdown）。关闭已接入的康佳电视。技能只发一次，发出后直接快答并后台核查。用于可以独立回执的关电视任务。",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ noArgs) (*mcp.CallToolResult, result, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ powerArgs) (*mcp.CallToolResult, result, error) {
 		run := func(ctx context.Context, tv television, dispatched func()) result {
 			if state := tv.ready(ctx); !state.Verified {
 				return state
@@ -353,7 +357,7 @@ func serve(auth string) error {
 	})
 	mcp.AddTool(server, &mcp.Tool{
 		Name: "tv_wake", Description: "打开已接入的康佳电视。技能确认当前状态，发出时快答并后台核查。用于可以独立回执的开电视任务。",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ noArgs) (*mcp.CallToolResult, result, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ powerArgs) (*mcp.CallToolResult, result, error) {
 		return nil, logResult("wake", jobs.start(ctx, "wake", 63*time.Second, power.wakeWithReceipt)), nil
 	})
 	mcp.AddTool(server, &mcp.Tool{

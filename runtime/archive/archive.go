@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -559,27 +558,26 @@ func status(cfg config, want string) (archiveStatus, error) {
 	pending := err == nil
 	ready := !pending && s.Cursor.Offset == end
 	if want != "" {
-		target, err := strconv.ParseUint(want, 10, 64)
-		if err != nil || target == 0 {
+		if !validTurnID(want) {
 			return archiveStatus{}, errors.New("无效的回合 ID")
 		}
 		ready = false
-		if through, _ := strconv.ParseUint(s.Cursor.TurnID, 10, 64); !pending && through >= target {
+		if !pending {
 			// The target must actually be present among committed records. A skipped
 			// question or fabricated ID must not open the compaction gate.
 			for _, t := range s.Topics {
 				for _, r := range t.Records {
-					if r.TurnID == want {
+					if r.TurnID == want && r.End <= s.Cursor.Offset {
 						ready = true
 					}
 				}
 			}
 		}
 	}
-	id, thresholdTurn, tokens := usageTrigger(cfg.Usage, f, end, s.Cursor)
+	thresholdTurn, tokens := usageTrigger(cfg.Usage, f, end, s.Cursor)
 	return archiveStatus{Through: s.Cursor.TurnID, Offset: s.Cursor.Offset, JournalBytes: end,
 		Archived: s.Archived, Skipped: s.Skipped, Topics: len(s.Topics), Pending: pending,
-		Ready: ready, ThresholdReached: id > 0, ThresholdTurn: thresholdTurn,
+		Ready: ready, ThresholdReached: thresholdTurn != "", ThresholdTurn: thresholdTurn,
 		ThresholdTokens: tokens, LastSlot: s.LastSlot}, nil
 }
 

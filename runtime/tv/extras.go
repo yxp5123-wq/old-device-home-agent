@@ -20,8 +20,9 @@ var (
 )
 
 type audioArgs struct {
-	Action string `json:"action" jsonschema:"read 查询；set 设到 value；adjust 按 value 增减；mute 静音；unmute 取消静音"`
-	Value  *int   `json:"value,omitempty" jsonschema:"set 用绝对音量；adjust 用有正负号的步数"`
+	ReplyMode string `json:"reply_mode,omitempty" jsonschema:"单项明确语音控制用 direct，查询或其他请求省略"`
+	Action    string `json:"action" jsonschema:"read 查询；set 设到 value；adjust 按 value 增减；mute 静音；unmute 取消静音"`
+	Value     *int   `json:"value,omitempty" jsonschema:"set 用绝对音量；adjust 用有正负号的步数"`
 }
 
 type audioState struct {

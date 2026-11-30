@@ -43,7 +43,7 @@ cd old-device-home-agent
 3. Sharp 语音路线还需要配置[本机语音服务](../examples/sharp/voice.example.json)和[PicoClaw 语音配置](../examples/sharp/picoclaw.example.json)。两个样例的本机鉴权占位值填成同一份本地值。模型密钥单独由语音服务读入。红外或局域网设备先核对目标的实际接口，再启用相应技能。
 4. 若目标设备已经能运行适配的 PicoClaw，先用 `picoclaw status` 核对工作区，再用 `picoclaw agent -m '请回答已连通'` 验证文字问答。使用原生 Shell 或该机型已经验证的普通权限启动器。Sharp 的语音网关由 `picoclaw gateway` 提供，按[部署说明](DEPLOYMENT.md)接入语音服务和 Android 客户端。
 
-APK 依赖、老系统启动器、录音与播报接口都按机型核对。当前公开版提供源码、样例和验证步骤，完整 Android 打包和安装器仍在完善。
+APK 依赖、老系统启动器、录音与播报接口都按机型核对。当前公开版提供源码、样例和验证步骤。APK 按目标机型的硬件和权限选用。
 
 ## 验收后给我看结果
 
